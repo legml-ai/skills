@@ -60,12 +60,29 @@ const SECRET_RULES = [
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/gu, "[redacted-key]"],
   [/\bA[KS]IA[0-9A-Z]{16}\b/gu, "[redacted-key]"],
   [/\bAIza[0-9A-Za-z_-]{35}\b/gu, "[redacted-key]"],
-  [/\b(?:mb_live|mb_test|whsec|mbat)_[A-Za-z0-9_-]{12,}/gu, "[redacted-key]"],
+  [/\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gu, "[redacted-key]"],
+  // Mirabase keys and sign-in tokens, and the keys a server is set up with that the engine masks too. A handoff is
+  // written as a file, which the server stores as it is, so this list has to know all of them.
+  [/\b(?:mb_live|mb_test|mb_manage|mbat|mbrt)_[A-Za-z0-9_-]{12,}/gu, "[redacted-key]"],
+  // Names such as `jina_embeddings_v3` begin like these keys: a key has no `_` for 20 characters, or is longer.
+  [/\b(?:cfut|jina|ntn)_(?:[A-Za-z0-9]{20}|[A-Za-z0-9_-]{36})[A-Za-z0-9_-]*/gu, "[redacted-key]"],
+  // Some webhook secrets are standard base64, with `+`, `/` and `=`.
+  [/\bwhsec_[A-Za-z0-9_+/=-]{12,}/gu, "[redacted-key]"],
+  // Every other Mirabase token is 43 characters after its prefix. Names are shorter. At that length a token is also
+  // known after `_` and after the `\n` of quoted JSON, where `\b` sees no start of a word.
+  [/(?:\b|(?<=_|\\[nrt]))(?:mb_live|mb_test|mb_manage|mb[a-z]{1,4}|whsec)_[A-Za-z0-9_-]{40,}/gu, "[redacted-key]"],
   // `GITHUB_TOKEN=…`, `export DB_PASSWORD=…`, `--api-key …`: the value goes, the name stays. Upper-case names only:
   // prose such as "the password reset flow" is left alone.
-  [/\b([A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?))=(?!\[redacted)("[^"]*"|'[^']*'|[^\s"';&|]+)/gu, "$1=[redacted]"],
+  [/\b([A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SECRET_?KEY|SEAL_?KEYS?|CREDENTIALS?))=(?!\[redacted)("[^"]*"|'[^']*'|[^\s"';&|]+)/gu, "$1=[redacted]"],
   [/(--?(?:password|passwd|token|secret|api-?key|auth)(?:=|\s+))(?!\[redacted)[^\s"';&|]+/giu, "$1[redacted]"],
+  // The same names in YAML, JSON and TOML: `POSTGRES_PASSWORD: …`, `"MIRABASE_API_KEY": "…"`.
+  [/\b([A-Z_][A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SECRET_?KEY|SEAL_?KEYS?|CREDENTIALS?))(["']?[ \t]{0,20}[:=][ \t]{0,20}["']?)(?!\[redacted)[^\s"'&;]{6,}/gu, "$1$2[redacted]"],
   [/\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)(["']?\s*[:=]\s*["']?)(?!\[redacted)[^\s"'&,;]{6,}/giu, "$1$2[redacted]"],
+  // At the end of a longer lower-case name the value must hold a digit, so code such as `user_password: string` is kept.
+  [/(?<=_)(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd)(["']?\s*[:=]\s*["']?)(?!\[redacted)(?=[^\s"'&,;0-9]{0,200}[0-9])[^\s"'&,;]{6,}/giu, "$1$2[redacted]"],
+  // `密码：…`, `口令是 …`, `password is …`. After a word instead of a colon the value must hold a digit, so prose is kept.
+  [/((?:密码|口令|密钥|令牌)["'”」]?\s{0,3}[:：=]\s{0,3}["'“「]?)(?!\[redacted)[!-~]{6,200}/gu, "$1[redacted]"],
+  [/((?:密码|口令|密钥|令牌|\bpassword|\bpasswd)\s{0,3}(?:是|为|改成|改为|is)\s{0,3}["'“「]?)(?!\[redacted)(?=[!-/:-~]{0,200}[0-9])[!-~]{6,200}/giu, "$1[redacted]"],
   // Credentials in a URL: `https://user:pass@host`. The scheme is bounded so a long run such as `a.a.a.…` (every dot a
   // place a scheme could start) is read once, not once per dot.
   [/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/:@]+:[^\s/@]+@/giu, "$1[redacted]@"],
@@ -227,6 +244,16 @@ function resultText(content) {
 }
 
 /**
+ * A message typed while Claude is working is an attachment in the transcript: here it is the user line it would have
+ * been. What came from elsewhere (a background task, another agent) names another origin. Any other row stays as it is.
+ */
+export function userRow(row) {
+  const sent = row.type === "attachment" ? row.attachment : undefined;
+  if (sent?.type !== "queued_command" || sent.commandMode !== "prompt" || sent.isMeta === true || (sent.origin?.kind ?? "human") !== "human") return row;
+  return { ...row, type: "user", message: { role: "user", content: sent.prompt } };
+}
+
+/**
  * A user line that a person typed. Not typed: sub-agent and meta lines, the summary Claude Code writes in the user's
  * place when it compacts a conversation (it holds assistant text and excerpts of files), and the note it leaves when a
  * request is interrupted.
@@ -239,7 +266,8 @@ function typedPrompt(row, strip) {
 }
 
 /**
- * The last task of a transcript: the last prompt a person typed, and every tool call after it with whether it failed.
+ * The last task of a transcript: the last prompt a person typed, with what they added while Claude was working on it
+ * (`ids` are the lines of both), and every tool call after it with whether it failed.
  * Only the leading `Exit code N` of a failed shell result is read, to get the exit code; the rest of any tool output is
  * not kept. Sidechain (sub-agent) lines are skipped. The format is not a documented contract: unknown lines are
  * skipped.
@@ -256,19 +284,25 @@ export function lastTask(path, strip) {
     if (line.trim() === "") continue;
     try {
       const row = JSON.parse(line);
-      if (row !== null && typeof row === "object" && !Array.isArray(row)) rows.push(row);
+      if (row !== null && typeof row === "object" && !Array.isArray(row)) rows.push(userRow(row));
     } catch {
       // Not ours to understand.
     }
   }
   let start = -1;
   let prompt = "";
+  let ids = [];
   rows.forEach((row, index) => {
     const text = typedPrompt(row, strip);
-    if (text !== "") {
-      start = index;
-      prompt = text;
+    if (text === "") return;
+    if (row.attachment !== undefined && start >= 0) {
+      prompt += `\n\n${text}`;
+      ids.push(row.uuid);
+      return;
     }
+    start = index;
+    prompt = text;
+    ids = [row.uuid];
   });
   if (start < 0) return undefined;
   const calls = [];
@@ -291,6 +325,7 @@ export function lastTask(path, strip) {
   const first = rows[start];
   return {
     promptId: typeof first.uuid === "string" ? first.uuid : `line-${start}`,
+    ids,
     prompt,
     startedAt: typeof first.timestamp === "string" && !Number.isNaN(Date.parse(first.timestamp)) ? first.timestamp : undefined,
     endedAt,
@@ -423,11 +458,11 @@ function captured(config, sessionId) {
   }
 }
 
-/** Whether the last prompt of the session is a task to send now: consented, used tools, not sent yet. */
-export function pendingTask(config, { sessionId, transcriptPath, cwd }, strip) {
+/** Whether the last prompt of the session is a task to send now: consented, used tools, not sent yet, not in `left` (unsaved.mjs). */
+export function pendingTask(config, { sessionId, transcriptPath, cwd, left }, strip) {
   if (!sessionId || !transcriptPath || !captureAllowed(config, cwd)) return undefined;
   const task = lastTask(transcriptPath, strip);
-  if (task === undefined || task.calls.length === 0 || captured(config, sessionId) === task.promptId) return undefined;
+  if (task === undefined || task.calls.length === 0 || captured(config, sessionId) === task.promptId || task.ids.some((id) => left?.has(id))) return undefined;
   return task;
 }
 

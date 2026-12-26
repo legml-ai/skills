@@ -9,9 +9,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 
-import { editedPaths, gitInfo, instanceName, leaseDir, leaseFile, leaseScope, mergeCodexToml, mergeHooks, shellTargets, shortSession, validLease } from "../hooks/team.mjs";
+import { editedPaths, gitInfo, instanceName, leaseDir, leaseFile, leaseScope, mergeHooks, shellTargets, shortSession, validLease } from "../hooks/team.mjs";
 import { createFakeMirabase } from "./team-fake-server.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -291,12 +292,12 @@ test("S3 handoff", async (t) => {
     assert.equal(firstPut.query.session_id, "worker@demo-repo/sessAAAA");
   });
   const h1 = fake.read(SPACE, handoff);
-  await t.test("the handoff lists the files edited and the open items", () => {
+  await t.test("the handoff of a role names the files edited, and nothing that was said", () => {
     assert.match(h1.text, /README\.md \(edited 1 time\)/u);
-    assert.match(h1.text, /## Open items\nNext step: add the npx/u);
+    assert.doesNotMatch(h1.text, /## (Task|Open items|Last note)|npx|typecheck|install section/u);
   });
   await t.test("uncommitted changes list whole paths (the first status line keeps its first letter)", () => assert.match(h1.text, /## Uncommitted changes\n- README\.md\n/u));
-  await t.test("credentials in the handoff are masked", () => assert.ok(!h1.text.includes(fakeSecret) && h1.text.includes("[redacted-key]")));
+  await t.test("no credential in the handoff", () => assert.ok(!h1.text.includes(fakeSecret)));
   await hook("post-tool", { ...edit(A(), "README.md"), hook_event_name: "PostToolUse" });
   const s2 = await hook("stop", { ...A(), hook_event_name: "Stop", last_assistant_message: "The install section is done. Next step: typecheck." });
   const puts = fake.log.filter((l) => l.method === "PUT" && l.query.path === handoff);
@@ -308,6 +309,7 @@ test("S3 handoff", async (t) => {
   const pc = await hook("pre-compact", { ...A(), hook_event_name: "PreCompact", trigger: "auto" });
   await t.test("PreCompact writes a draft (state: draft) and prints nothing", () => assert.ok(pc.code === 0 && pc.stdout === "" && /state: draft/u.test(fake.read(SPACE, handoff).text)));
   fake.put(SPACE, handoff, "changed by another client", "prn_lead");
+  await hook("post-tool", { ...edit(A(), "README.md"), hook_event_name: "PostToolUse" });
   await hook("stop", { ...A(), hook_event_name: "Stop", last_assistant_message: "Wrapping up: typecheck passes." });
   const last = fake.log.filter((l) => l.method === "PUT" && l.query.path === handoff).slice(-2).map((l) => l.status);
   await t.test("a handoff changed by someone else: 412, read again, written with the new If-Match", () => assert.deepEqual(last, [412, 200]));
@@ -335,7 +337,8 @@ test("S4 taking over", async (t) => {
   const d0 = await hook("session-start", { ...D, hook_event_name: "SessionStart", source: "startup" });
   await t.test("D reads its instance's last handoff", () => {
     assert.match(ctx(d0), /## Your last handoff/u);
-    assert.match(ctx(d0), /Wrapping up: typecheck passes/u);
+    assert.match(ctx(d0), /## Files edited\n- README\.md \(edited 3 times\)/u);
+    assert.doesNotMatch(ctx(d0), /Wrapping up/u);
   });
   await t.test("D is not warned about its own predecessor's released lease (same instance, same checkout)", () => assert.doesNotMatch(ctx(d0), /README\.md (was|is being) edited by worker@demo-repo \(/u));
   await t.test("a lease on another branch is listed apart, for reference only", () => assert.match(ctx(d0), /## Being edited on other branches or worktrees[^\n]*\n\n- README\.md is being edited by worker@demo-repo-feature/u));
@@ -396,7 +399,11 @@ test("S8 failures do not interrupt the session", async (t) => {
   const r = await hook("session-start", { ...J, hook_event_name: "SessionStart" }, down);
   await t.test("server unreachable: exit 0, the session is told nothing was read", () => assert.ok(r.code === 0 && /not connected/u.test(ctx(r)), ctx(r)));
   const e = await hook("pre-tool", edit(J, "README.md"), down);
-  await t.test("server unreachable: the edit check lets the edit through silently", () => assert.ok(e.code === 0 && e.stdout.trim() === ""));
+  await t.test("server unreachable: the edit check lets the edit through and tells the user it was not compared", () => {
+    const out = JSON.parse(e.stdout);
+    assert.ok(e.code === 0 && out.hookSpecificOutput === undefined);
+    assert.match(out.systemMessage, /README\.md was not compared with what others are editing/u);
+  });
   const s = await hook("stop", { ...J, hook_event_name: "Stop", last_assistant_message: "x" }, down);
   await t.test("server unreachable: Stop exits 0", () => assert.equal(s.code, 0));
   const bad = join(work, "bad-wt");
@@ -416,7 +423,7 @@ test("S8 failures do not interrupt the session", async (t) => {
   const none = await hook("session-start", { session_id: "x", cwd: plain });
   await t.test("a settings copy of the hooks in a folder that left the team prints nothing", () => assert.ok(none.code === 0 && none.stdout.trim() === ""));
   const viaPlugin = await runNode([HOOK, "session-start"], { input: { session_id: "x", cwd: plain } });
-  await t.test("outside a team the plugin's own hook behaves as before (not set up)", () => assert.match(viaPlugin.stdout, /Mirabase plugin: not set up/u));
+  await t.test("outside a team the plugin's own hook says that automatic memory is off", () => assert.match(viaPlugin.stdout, /Mirabase plugin: automatic memory is off/u));
   const stepAside = await runNode([HOOK, "session-start"], { input: { session_id: "x", cwd: repo } });
   await t.test("in a team checkout whose hooks are in settings, the plugin's copy steps aside", () => assert.equal(stepAside.stdout, ""));
 });
@@ -434,7 +441,7 @@ test("S10 folders longer than one page", async (t) => {
   const listed = fake.log.filter((l) => l.path.endsWith("/tree") && l.query.path === "/handoffs").length;
   const y0 = await hook("session-start", { ...session(repo, "sessYYYY-1313"), hook_event_name: "SessionStart", source: "startup" });
   const pages = fake.log.filter((l) => l.path.endsWith("/tree") && l.query.path === "/handoffs").length - listed;
-  await t.test("with more than 100 handoffs, the last one is still found (next_cursor)", () => assert.ok(/The paging handoff/u.test(ctx(y0)) && pages >= 2, `${pages} pages`));
+  await t.test("with more than 100 handoffs, the last one is still found (next_cursor)", () => assert.ok(/## Your last handoff \(\/handoffs\/worker@demo-repo\/[^)]+-sessZZZZ\.md\)/u.test(ctx(y0)) && pages >= 2, `${pages} pages`));
   await t.test("with more than 100 leases, a file being edited still shows", () => assert.match(ctx(y0), /docs\/paged\.md is being edited by worker@demo-repo \(session sessZZZZ/u));
 });
 
@@ -565,11 +572,6 @@ test("S13b apply_patch and settings merging, as functions", async (t) => {
     const merged = mergeHooks({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo mine" }, { type: "command", command: "node /old/mirabase.mjs stop --via settings" }] }] } }, { Stop: [{ hooks: [{ type: "command", command: "node /new/mirabase.mjs stop --via settings" }] }] }, "mirabase.mjs");
     assert.deepEqual(merged.hooks.Stop.flatMap((g) => g.hooks.map((h) => h.command)), ["echo mine", "node /new/mirabase.mjs stop --via settings"]);
   });
-  await t.test("config.toml: the mirabase section is replaced, other sections kept", () => {
-    const text = mergeCodexToml('model = "o"\n\n[mcp_servers.mirabase]\nurl = "old"\n\n[mcp_servers.mirabase.env]\nA = "1"\n\n[profiles.x]\nmodel = "y"\n', "https://api.mirabase.io");
-    assert.ok(text.includes('model = "o"') && text.includes("[profiles.x]") && !text.includes('url = "old"') && !text.includes("[mcp_servers.mirabase.env]"));
-    assert.match(text, /url = "https:\/\/api\.mirabase\.io\/mcp"/u);
-  });
 });
 
 // ---------- S14 an engine without G1, G2, G4 ----------
@@ -613,9 +615,10 @@ test("S14 feature detection falls back on older engines", async (t) => {
       assert.ok(!old.log.some((l) => l.path.endsWith("/activity") && l.query.exclude_actor !== undefined));
       assert.doesNotMatch(ctx(start), /src\/own\.ts/u);
     });
-    const probes = old.log.filter((l) => l.path.endsWith("/changes")).length;
+    const probed = () => old.log.filter((l) => l.path.endsWith("/changes") && l.status === 422).length;
+    const probes = probed();
     await hook("session-start", { ...session(dir, "sessOLD2"), hook_event_name: "SessionStart" });
-    await t.test("the probe result is cached", () => assert.equal(old.log.filter((l) => l.path.endsWith("/changes")).length, probes));
+    await t.test("the probe result is cached", () => assert.equal(probed(), probes));
   } finally {
     await old.close();
   }
@@ -651,7 +654,9 @@ test("S15 init, rotate, revoke against an engine with G1 and G4", async (t) => {
     assert.ok(!Object.keys(fake.keys).some((k) => agent.includes(k)));
   });
   const L = session(dir, "sessLEAD-1");
+  await hook("post-tool", { ...edit(L, "README.md"), hook_event_name: "PostToolUse" });
   await hook("stop", { ...L, hook_event_name: "Stop", last_assistant_message: "First note." });
+  await hook("post-tool", { ...edit(L, "README.md"), hook_event_name: "PostToolUse" });
   await hook("stop", { ...L, hook_event_name: "Stop", last_assistant_message: "Second note." });
   const handoffPuts = fake.log.filter((l) => l.method === "PUT" && String(l.query.path).startsWith("/handoffs/lead@init-repo/")).map((l) => l.status);
   await t.test("with If-Match required, the handoff hooks still write (201, then 200 with If-Match)", () => assert.deepEqual(handoffPuts, [201, 200]));
@@ -758,7 +763,7 @@ test("S17 shell commands that would overwrite or discard a file are checked", as
   const discard = await hook("pre-tool", bash(Q, "rm pred-notes.md"));
   await t.test("discarding a predecessor's uncommitted file is stopped, naming that session", () => {
     assert.equal(hso(discard).permissionDecision, "deny");
-    assert.match(hso(discard).permissionDecisionReason, /pred-notes\.md was edited \d+ minutes ago by worker@demo-repo \(session sessPPPP[^)]*\)[^\n]*\(this command would discard or overwrite those changes\)/u);
+    assert.match(hso(discard).permissionDecisionReason, /pred-notes\.md was edited at \d{4}-\d\d-\d\d \d\d:\d\d UTC by worker@demo-repo \(session sessPPPP[^)]*\)[^\n]*\(this command would discard or overwrite those changes\)/u);
   });
   const both = await hook("pre-tool", bash(session(repo, "sessQ1Q1-2222"), "git checkout -- pred-notes.md && echo more >> pred-notes.md"));
   await t.test("a command that discards and then writes the same file is stopped too", () => assert.equal(hso(both).permissionDecision, "deny"));
@@ -818,14 +823,16 @@ test("S19 settings hooks survive a plugin update", async (t) => {
   const dir = join(work, "updated-wt");
   sh(repo, "git", ["worktree", "add", "-q", "-b", "updated", dir]);
   await cli(["assign", "--role", "worker", "--space", SPACE, "--dir", dir, "--api-url", API]);
-  const agentFile = join(dir, ".mirabase", "agent.json");
-  const agent = JSON.parse(readFileSync(agentFile, "utf8"));
   const gone = join(work, "old-plugin", "hooks", "mirabase.mjs");
-  writeFileSync(agentFile, JSON.stringify({ ...agent, hook_target: gone }));
+  // The worktree's own settings and the main folder's, which Claude Code reads there too, name the old copy.
+  const settings = [dir, repo].map((top) => join(top, ".claude", "settings.local.json"));
+  const written = settings.map((file) => readFileSync(file, "utf8"));
+  settings.forEach((file, i) => writeFileSync(file, written[i].replaceAll(HOOK, gone)));
   const shim = join(teamHome, "bin", "mirabase-hook.mjs");
   const viaShim = await runNode([shim, gone, "session-start", "--via", "settings"], { input: { session_id: "upd1", cwd: dir } });
   await t.test("the stable entry point exits 0 quietly when the plugin copy it names is gone", () => assert.ok(viaShim.code === 0 && viaShim.stdout === "" && viaShim.stderr === "", viaShim.stderr));
   const viaPlugin = await runNode([HOOK, "session-start"], { input: { session_id: "sessUPD2", cwd: dir } });
+  settings.forEach((file, i) => writeFileSync(file, written[i]));
   await t.test("the installed plugin's own hook then runs the team session instead of stepping aside", () => assert.match(viaPlugin.stdout, /you are worker@updated-wt/u));
   const live = await runNode([shim, HOOK, "session-start", "--via", "settings"], { input: { session_id: "sessUPD3", cwd: repo } });
   await t.test("with the copy present, the entry point runs it", () => assert.match(live.stdout, /you are worker@demo-repo/u));
@@ -849,6 +856,12 @@ test("S20 the handoff names the task; a Codex transcript is read", async (t) => 
     assert.deepEqual(m.map((x) => x.role), ["user", "assistant"]);
     assert.equal(m[0].content, "Fix the flaky parser test");
   });
+  // Alone in its Space, a role keeps what was said for its next session. The Space of the other tests is shared.
+  const members = fake.spaces.get(SPACE).members;
+  const others = [...members];
+  members.clear();
+  members.set("prn_worker", { role: "editor", write_mode: "direct" });
+  await codexHook("session-start", { ...T, hook_event_name: "SessionStart", source: "startup" });
   await codexHook("user-prompt", { ...T, hook_event_name: "UserPromptSubmit", prompt: "Fix the flaky parser test" });
   await codexHook("post-tool", { ...T, hook_event_name: "PostToolUse", tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Update File: docs/codex.md\n*** End Patch" } });
   await codexHook("stop", { ...T, hook_event_name: "Stop" });
@@ -867,6 +880,7 @@ test("S20 the handoff names the task; a Codex transcript is read", async (t) => 
     { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Stopped." }] } },
   ].map((r) => JSON.stringify({ timestamp: new Date().toISOString(), ...r })).join("\n");
   writeFileSync(P.transcript_path, `${planRollout}\n`);
+  await codexHook("session-start", { ...P, hook_event_name: "SessionStart", source: "startup" });
   await codexHook("user-prompt", { ...P, hook_event_name: "UserPromptSubmit", prompt: "Do steps 1 to 3 of the parser fix, stop after step 2" });
   await codexHook("stop", { ...P, hook_event_name: "Stop" });
   const planPath = [...fake.spaces.get(SPACE).files.keys()].find((p) => p.endsWith("-codexPLN.md"));
@@ -874,7 +888,17 @@ test("S20 the handoff names the task; a Codex transcript is read", async (t) => 
   await t.test("with only \"Stopped.\", the open items come from the last update_plan, before the quoted task", () => {
     assert.match(planText, /## Open items\n- \[ \] Step 3: rerun the parser tests\n\n## Task\n[^\n]+\n\n> Do steps 1 to 3/u);
   });
+  // Somebody joins while the session is open: the next note has nothing of the conversation any more.
+  members.set("prn_lead", { role: "editor", write_mode: "direct" });
+  await codexHook("post-tool", { ...P, hook_event_name: "PostToolUse", tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Update File: docs/plan.md\n*** End Patch" } });
   await codexHook("session-end", { ...P, hook_event_name: "SessionEnd" });
+  await t.test("when somebody joined since session start, only the files are named", () => {
+    const now = fake.read(SPACE, planPath).text;
+    assert.match(now, /## Files edited\n- docs\/plan\.md \(edited 1 time\)/u);
+    assert.doesNotMatch(now, /## (Task|Open items|Last note)|parser/u);
+  });
+  members.clear();
+  for (const [id, member] of others) members.set(id, member);
   const local = join(DATA, "team", "sessions", "codexTTT-20.handoff.json");
   await t.test("the local copy is private (0600 in a 0700 folder)", () => {
     assert.equal(statSync(local).mode & 0o777, 0o600);
@@ -901,6 +925,81 @@ test("S21 an unreachable engine is given up on for a while", async (t) => {
     assert.equal(second.stdout.trim(), "");
     assert.equal(seen.length, 1);
     assert.equal(seen[0].unreachable, true);
+  });
+});
+
+test("S21 an engine that is slow or busy: the check comes back soon, and the user knows when it was missing", async (t) => {
+  let mode = "slow";
+  let busy = 0;
+  // In front of the test's engine: it leaves requests unanswered, or refuses the first two writes as busy.
+  const front = createServer(async (req, res) => {
+    if (mode === "slow") return;
+    if (mode === "busy" && req.method === "PUT" && busy < 2) {
+      busy += 1;
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "space_busy", status: 409, message: "another write holds this Space", retryable: true } }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const headers = { ...req.headers };
+    for (const h of ["host", "connection", "content-length", "transfer-encoding"]) delete headers[h];
+    const answer = await fetch(`${API}${req.url}`, { method: req.method, headers, ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}) });
+    res.writeHead(answer.status, { "Content-Type": answer.headers.get("content-type") ?? "text/plain", ...(answer.headers.get("etag") ? { ETag: answer.headers.get("etag") } : {}) });
+    res.end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise((r) => front.listen(0, "127.0.0.1", r));
+  t.after(() => { front.closeAllConnections(); front.close(); });
+  const via = { MIRABASE_API_URL: `http://127.0.0.1:${front.address().port}` };
+  const S = session(repo, "sessSLOW-2323");
+  const first = await hook("pre-tool", edit(S, "slow/a.txt"), via);
+  await t.test("a check without an answer says so and does not stop the edit", () => {
+    assert.match(JSON.parse(first.stdout).systemMessage, /slow\/a\.txt was not compared/u);
+    const state = JSON.parse(readFileSync(join(DATA, "team", "sessions", "sessSLOW-2323.json"), "utf8"));
+    assert.ok(state.unreachableUntil - Date.now() <= 10_000, "back within ten seconds, not a minute");
+  });
+  const file = join(DATA, "team", "sessions", "sessSLOW-2323.json");
+  const later = () => writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), unreachableUntil: 0 }));
+  later();
+  await t.test("the user is told once, not at every edit", async () => assert.equal((await hook("pre-tool", edit(S, "slow/b.txt"), via)).stdout.trim(), ""));
+  later();
+  mode = "busy";
+  await t.test("a busy Space is asked again, so the note about the edit is there", async () => {
+    assert.equal((await hook("pre-tool", edit(S, "slow/c.txt"), via)).stdout.trim(), "");
+    assert.equal(busy, 2);
+    assert.ok(Object.values(JSON.parse(readFileSync(file, "utf8")).leases).some((l) => l.rel === "slow/c.txt"));
+  });
+});
+
+test("S21 a session that edited many files over a slow connection releases them all, and the next one is not stopped", async (t) => {
+  const front = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    await new Promise((r) => setTimeout(r, 150));
+    const headers = { ...req.headers };
+    for (const h of ["host", "connection", "content-length", "transfer-encoding"]) delete headers[h];
+    const answer = await fetch(`${API}${req.url}`, { method: req.method, headers, ...(chunks.length > 0 ? { body: Buffer.concat(chunks) } : {}) });
+    res.writeHead(answer.status, { "Content-Type": answer.headers.get("content-type") ?? "text/plain", ...(answer.headers.get("etag") ? { ETag: answer.headers.get("etag") } : {}) });
+    res.end(Buffer.from(await answer.arrayBuffer()));
+  });
+  await new Promise((r) => front.listen(0, "127.0.0.1", r));
+  t.after(() => { front.closeAllConnections(); front.close(); });
+  const M = session(repo, "sessMANY-2424");
+  const names = Array.from({ length: 14 }, (_, i) => `many/${i}.txt`);
+  for (const name of names) await hook("pre-tool", edit(M, name));
+  await hook("session-end", { ...M, hook_event_name: "SessionEnd", reason: "exit" }, { MIRABASE_API_URL: `http://127.0.0.1:${front.address().port}` });
+  await t.test("every lease is released", () => {
+    assert.deepEqual(names.filter((name) => JSON.parse(fake.read(SPACE, leasePath(name)).text).released !== true), []);
+  });
+  await t.test("a lease of one's own that ran out without a release stops nobody's own next session, but still a colleague's", async () => {
+    const path = leasePath("many/0.txt");
+    const lease = JSON.parse(fake.read(SPACE, path).text);
+    const at = new Date(Date.now() - 60_000).toISOString();
+    fake.put(SPACE, path, JSON.stringify({ ...lease, released: false, last_edit_at: at, expires: at }), "prn_worker");
+    assert.equal((await hook("pre-tool", edit(session(repo, "sessNEXT-2525"), "many/0.txt"))).stdout.trim(), "");
+    const other = leasePath("many/1.txt", "amy@elsewhere");
+    fake.put(SPACE, other, JSON.stringify({ ...lease, path: "many/1.txt", instance: "amy@elsewhere", released: false, last_edit_at: at, expires: at }), "prn_other");
+    assert.match((await hook("pre-tool", edit(session(repo, "sessNEXT-2525"), "many/1.txt"))).stdout, /amy@elsewhere/u);
   });
 });
 

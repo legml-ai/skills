@@ -14,7 +14,7 @@ import { loadSurface, startMockServer } from "../evals/lib/mock-server.mjs";
 import { buildRouter, evaluateTriggers, overlapReport, tokenize } from "../evals/lib/router.mjs";
 import { loadSkills } from "../evals/lib/skills.mjs";
 import { parseArgs, plan } from "../evals/live/run-live.mjs";
-import { scenarioFindings } from "../evals/run.mjs";
+import { everydayHits, scenarioFindings } from "../evals/run.mjs";
 
 const json = (name) => JSON.parse(readFileSync(new URL(`../evals/${name}`, import.meta.url), "utf8"));
 const skills = loadSkills();
@@ -39,6 +39,12 @@ test("the descriptions route the trigger set (lexical heuristic, offline)", () =
   assert.ok(result.top1 >= 0.93, `top-1 ${result.top1.toFixed(3)}; misses: ${misses}`);
   assert.ok(result.top2 >= 0.97, `top-2 ${result.top2.toFixed(3)}`);
   assert.ok(result.byLanguage.en >= 0.9 && result.byLanguage.zh >= 0.9, JSON.stringify(result.byLanguage));
+  // Everyday requests name no product; the word-overlap router finds few of them. The floor is what it finds today
+  // (0 of 34 before): session start carries the rule for the rest (hooks/spaces.mjs, everydayRule).
+  const day = everydayHits(router);
+  const found = ["read", "save", "edit"].reduce((n, group) => n + day[group].tuned[0] + day[group].held[0], 0);
+  assert.ok(found >= 6, JSON.stringify(day));
+  assert.ok(day.none.tuned[0] + day.none.held[0] >= 4, JSON.stringify(day));
   assert.ok(result.noneCorrect >= 0.66, `no-skill prompts ${result.noneCorrect.toFixed(3)}`);
 });
 
@@ -170,4 +176,23 @@ test("the live runner plans by default and never calls a model without both appr
     assert.match(run.stdout, /plan only: nothing was run/);
   }
   assert.throws(() => parseArgs(["--runs", "0"]), /positive integer/);
+});
+
+test("the cases on which Space to read and write are complete, and most of them stay private or ask", () => {
+  const { spaces, cases } = json("space-cases.json");
+  assert.equal(cases.length, 77);
+  assert.equal(new Set(cases.map((item) => item.id)).size, cases.length);
+  const known = new Set([...Object.keys(spaces), "all"]);
+  for (const item of cases) {
+    assert.ok(item.zh && item.en && item.setup && item.why && item.client, item.id);
+    assert.ok(item.read.every((space) => known.has(space)), item.id);
+    assert.ok(item.write === null || item.write === "account" || known.has(item.write), item.id);
+    assert.ok(["read", "save", "own", "ask", "proposal", "not_saved", "move", "undo"].includes(item.behaviour), item.id);
+    assert.equal(["read", "ask", "not_saved"].includes(item.behaviour) && item.write !== null && item.step === null, false, `${item.id}: nothing is saved before the answer`);
+    if (item.behaviour === "own") assert.ok(["own", "account"].includes(item.write), item.id);
+    if (item.step === 5) assert.ok(["own", "account"].includes(item.write), item.id);
+    // A purpose never chooses the Space where the folder decides, or in a repository that joined nothing.
+    if (item.step === 4) assert.doesNotMatch(item.setup, /folder=|repository/u, item.id);
+  }
+  assert.ok(cases.filter((item) => ["own", "ask", "not_saved"].includes(item.behaviour)).length >= 25);
 });
