@@ -9,7 +9,7 @@
 // wherever they turn up. The transcript is written after the hooks run, and a killed session runs none: whoever needs
 // the ids next reads what has been added since. A record holds no text and no key.
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, utimesSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
@@ -110,9 +110,11 @@ function catchUp(record) {
 function forgetOld(config) {
   for (const name of readdirSync(folderOf(config))) {
     const file = join(folderOf(config), name);
-    if (Date.now() - statSync(file).mtimeMs > KEPT_MS) unlinkSync(file);
+    if (Date.now() - statSync(file).mtimeMs > KEPT_MS) rmSync(file, { recursive: true, force: true });
   }
 }
+
+const isOpen = (record) => record?.times.at(-1)?.[1] === null;
 
 /**
  * Keeps when nothing was being saved in this session, and which lines were said then. `told`: whether it was just said
@@ -124,12 +126,13 @@ export function followSaving(config, { sessionId, transcriptPath }, told, compac
   if (!sessionId) return guess;
   const file = recordOf(config, sessionId);
   if (!guess && !existsSync(file)) return false;
-  let silent = guess;
+  // Known before anything is written: a lock or a disk that fails must not turn "not saved" into "saved".
+  let silent = told ?? (isOpen(readRecord(file)) || !config.capture);
   try {
-    whileLocked(file, () => {
+    whileLocked(file, (stillSame) => {
       const record = readRecord(file) ?? { times: [], ids: [], read: 0, last: [] };
       const time = record.times.at(-1);
-      const open = time !== undefined && time[1] === null;
+      const open = isOpen(record);
       silent = told ?? (open || !config.capture);
       const now = Math.floor(performance.timeOrigin);
       if (transcriptPath && transcriptPath !== record.transcript) Object.assign(record, { transcript: transcriptPath, read: 0, last: [] });
@@ -138,9 +141,10 @@ export function followSaving(config, { sessionId, transcriptPath }, told, compac
       if (!open && !config.capture && (compacted || !told)) Object.assign(record, { times: [...record.times, [0, told ? now : null]], read: 0, last: [] });
       if (told) record.times.push([now, null]);
       catchUp(record);
+      stillSame();
       writeAtomic(file, record);
       forgetOld(config);
-    });
+    }, config);
   } catch {
     // Nowhere to keep it.
   }
@@ -188,11 +192,16 @@ export function leftOut(config, transcriptPath) {
       if (record === undefined) continue;
       const size = record.transcript ? sizeOf(record.transcript) : undefined;
       if (size !== undefined && size !== record.read) {
-        whileLocked(file, () => {
-          record = readRecord(file) ?? record;
-          catchUp(record);
-          writeAtomic(file, record);
-        });
+        try {
+          whileLocked(file, (stillSame) => {
+            record = readRecord(file) ?? record;
+            catchUp(record);
+            stillSame();
+            writeAtomic(file, record);
+          }, config);
+        } catch {
+          // Not kept, so it is read again next time. The ids count all the same.
+        }
       }
       const found = record.ids.filter((id) => here.has(id));
       // The times of another conversation say nothing about this one, nor does one from 0, which no session start announced.
